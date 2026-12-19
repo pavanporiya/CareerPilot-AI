@@ -74,3 +74,8 @@ Thumbs.db
 .idea/
 *.sublime-workspace
 *.sublime-project
+
+# Local setup notes, certificates & helper scripts
+SupaBase.txt
+CareerPilot-Supabase-Setup.py
+Certificate/
