@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    name: Backend Tests & Migrations
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Verify imports and Alembic migrations (isolated SQLite)
+        env:
+          ENVIRONMENT: development
+          ENABLE_LIVE: "false"
+        run: |
+          TMP_DIR=$(mktemp -d)
+          export DATA_DIR="$TMP_DIR"
+          export DATABASE_URL="sqlite:///$TMP_DIR/ci_migrate.db"
+          alembic upgrade head
+          python -c "import backend.app.main, backend.app.worker, backend.app.scheduler, backend.app.gmail"
+
+      - name: Run pytest suite
+        env:
+          ENVIRONMENT: development
+          ENABLE_LIVE: "false"
+        run: pytest backend/tests -q
+
+  frontend:
+    name: Frontend TypeCheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npm run check
+
+      - name: Production Next.js build
+        run: npm run build
+
+  security:
+    name: Repository Security Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for forbidden tracked files and secret patterns
+        run: |
+          set -euo pipefail
+          FORBIDDEN=$(git ls-files | grep -E '(^\.env$|^\.env\.[^e]|^\.local/|\.db$|\.db-shm$|\.db-wal$|\.sqlite|client_secret.*\.json$|credentials\.json$|token\.json$|DATA_KEY$|LOCAL_KEY$)' || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "Forbidden sensitive files tracked in git:"
+            echo "$FORBIDDEN"
+            exit 1
+          fi
+          if grep -rnE '(AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|-----BEGIN (RSA |EC )?PRIVATE KEY-----)' . --exclude-dir=.git --exclude-dir=node_modules; then
+            echo "Potential hardcoded secret detected!"
+            exit 1
+          fi
+          echo "Security checks passed."
