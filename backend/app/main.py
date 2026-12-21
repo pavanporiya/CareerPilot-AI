@@ -18,7 +18,7 @@ async def lifespan(app):
     init()
     try:
         with Session() as s:
-            recover_tasks(s, retry_failed=False)
+            recover_tasks(s, retry_failed=False, on_startup=True)
             s.commit()
     except Exception:
         pass
@@ -331,8 +331,6 @@ def answer(body: dict):
             a = a or Answer(key=k)
             a.data = dict(question=q, answer=value)
             s.add(a)
-        if not s.get(Control, 1).sandbox:
-            stop(s)
         log(s, "Answer bank updated")
         s.commit()
     return {"ok": True}
@@ -356,6 +354,24 @@ def sources(body: dict):
         log(s, "Discovery sources saved")
         s.commit()
     return {"ok": True}
+
+
+@app.post("/api/jobs/reevaluate")
+def reevaluate_jobs():
+    with Session() as s:
+        lock(s)
+        total = 0
+        eligible = 0
+        for a in s.query(Application).filter(Application.applied == None, Application.closed == False):
+            for model in (Letter, Submitted, Version):
+                s.query(model).filter_by(app=a.id).delete()
+            res = score(s, s.get(Job, a.job), a, s.query(Match).filter_by(job=a.job).one())
+            total += 1
+            if res["eligible"]:
+                eligible += 1
+        log(s, f"Re-evaluated {total} jobs • {eligible} eligible")
+        s.commit()
+    return {"ok": True, "evaluated": total, "eligible": eligible}
 
 
 @app.post("/api/jobs")
@@ -552,8 +568,10 @@ def cron_tick(request: Request, bg: BackgroundTasks):
     if not provided or not secrets.compare_digest(provided.encode(), secret_val.encode()):
         error("Unauthorized cron trigger", 401)
     tick()
-    bg.add_task(drain_all, 12)
-    return {"ok": True, "queued": True}
+    bg.add_task(drain_all, 25)
+    with Session() as s:
+        queued = s.query(Task).filter_by(state="Queued").count()
+    return {"ok": True, "queued": queued, "ts": time.time()}
 
 
 @app.post("/api/gmail/test")
@@ -575,6 +593,11 @@ def control(action: str, body: dict, bg: BackgroundTasks):
         c = s.get(Control, 1)
         if action in ("stop", "pause"):
             stop(s, "Stopped" if action == "stop" else "Paused")
+        elif action == "revoke":
+            c.sandbox = True
+            c.generation += 1
+            s.query(Consent).filter(Consent.revoked == None).update({"revoked": time.time()})
+            log(s, "Live authorization revoked • switched to sandbox")
         elif action in ("sandbox", "live"):
             if action == "live":
                 if os.getenv("ENABLE_LIVE") != "true" or not s.get(Profile, 1).verified:
@@ -600,12 +623,13 @@ def control(action: str, body: dict, bg: BackgroundTasks):
             if active:
                 if active.state == "Queued" and active.created < time.time() - 120:
                     active.state = "Cancelled"
+                    active.error = "Superseded by manual run"
                 else:
                     error("Run already in progress")
             enqueue(s, action)
             bg.add_task(drain_all)
         elif action == "recover":
-            count = recover_tasks(s, retry_failed=True)
+            count = recover_tasks(s, retry_failed=True, force=True)
             if count or s.query(Task).filter_by(state="Queued").first():
                 bg.add_task(drain_all)
         elif action == "read":
@@ -659,30 +683,71 @@ def state():
         failed_tasks = s.query(Task).filter_by(state="Failed").count()
         now = time.time()
         stuck_tasks = s.query(Task).filter(
-            ((Task.state == "Running") & ((Task.lease < now) | (Task.updated < now - 900)))
+            ((Task.state == "Running") & ((Task.lease < now) | (Task.updated < now - 300)))
             | ((Task.state == "Queued") & (Task.created < now - 900))
         ).count()
+        recent_tasks = [
+            dict(
+                id=t.id,
+                name=t.name,
+                slot=t.slot,
+                state=t.state,
+                attempts=t.attempts,
+                error=t.error,
+                created=t.created,
+                started=t.started,
+                ended=t.ended,
+                lease=t.lease,
+            )
+            for t in s.query(Task).order_by(Task.id.desc()).limit(15)
+        ]
         try:
             s.execute(text("SELECT 1"))
             db_ok = True
         except Exception:
             db_ok = False
         today_ts = midnight(c.data)
-        today_jobs = s.query(Application, Match).join(Match, Match.job == Application.job).all()
-        daily_summary = dict(
-            discovered=sum(1 for a, _ in today_jobs if a.created >= today_ts),
-            eligible=sum(1 for a, m in today_jobs if a.created >= today_ts and m.eligible),
-            applied=sum(1 for a, _ in today_jobs if a.applied and a.applied >= today_ts),
-            failed=sum(1 for a, _ in today_jobs if a.status == "Failed" and a.updated >= today_ts),
+        all_rows = (
+            s.query(Application, Match, Job, Source)
+            .join(Match, Match.job == Application.job)
+            .join(Job, Job.id == Application.job)
+            .join(Source, Source.id == Job.source)
+            .all()
         )
+        daily_summary = dict(
+            discovered=sum(1 for a, _, _, _ in all_rows if a.created >= today_ts),
+            eligible=sum(1 for a, m, _, _ in all_rows if a.created >= today_ts and m.eligible),
+            applied=sum(1 for a, _, _, _ in all_rows if a.applied and a.applied >= today_ts),
+            failed=sum(1 for a, _, _, _ in all_rows if a.status == "Failed" and a.updated >= today_ts),
+        )
+        rej_counts = {}
+        src_stats = {}
+        for a, m, j, src in all_rows:
+            st = src_stats.setdefault(
+                src.name, dict(name=src.name, discovered=0, eligible=0, applied=0, failed=0, status=src.status)
+            )
+            st["discovered"] += 1
+            if m.eligible:
+                st["eligible"] += 1
+            else:
+                for r in (m.info.get("rejected") or m.info.get("review") or [m.info.get("reason") or "Unknown"]):
+                    rej_counts[r] = rej_counts.get(r, 0) + 1
+            if a.applied:
+                st["applied"] += 1
+            if a.status == "Failed":
+                st["failed"] += 1
+        top_rejections = sorted(
+            [dict(reason=k, count=v) for k, v in rej_counts.items()], key=lambda x: -x["count"]
+        )[:8]
         hb_ok = bool(c.heartbeat and time.time() - c.heartbeat < 1200)
+        cron_ok = bool(c.cron_at and time.time() - c.cron_at < 1800)
         if c.state == "Paused":
             truthful = "Paused"
         elif c.state == "Stopped":
             truthful = "Stopped"
         elif running_tasks > 0:
             truthful = "Processing"
-        elif not hb_ok and c.state == "Running":
+        elif not hb_ok and not cron_ok and c.state == "Running":
             truthful = "Worker offline"
         elif not pr.verified:
             truthful = "Authorization required"
@@ -692,6 +757,26 @@ def state():
             truthful = "Scheduled"
         else:
             truthful = c.state
+        why_stopped = None
+        if c.state == "Stopped":
+            why_stopped = "Automation stopped (after setup/source change or emergency stop). Click Start sandbox schedule or Enable Live Mode."
+        elif c.state == "Paused":
+            why_stopped = "Automation paused by owner."
+        why_run_disabled = (
+            f"{running_tasks} task(s) currently running — wait or click Recover & retry."
+            if running_tasks > 0
+            else None
+        )
+        live_env = os.getenv("ENABLE_LIVE") == "true"
+        owner_env = os.getenv("OWNER_EMAIL", "").strip().lower()
+        gmail_email = account.tokens.get("email") if account else None
+        live_checklist = [
+            dict(label="Server ENABLE_LIVE=true", ok=live_env),
+            dict(label="Profile verified", ok=bool(pr.verified)),
+            dict(label="Active resume uploaded", ok=bool(pr.resume)),
+            dict(label="Gmail connected", ok=bool(account) or not c.data.get("email")),
+            dict(label="Eligible jobs available", ok=any(m.eligible for _, m, _, _ in all_rows)),
+        ]
         return dict(
             profile=p,
             preferences=preferences(s),
@@ -702,14 +787,16 @@ def state():
                 state=c.state,
                 truthfulStatus=truthful,
                 workerOnline=hb_ok,
+                cronOnline=cron_ok,
+                cronHeartbeat=c.cron_at,
                 sandbox=c.sandbox,
                 generation=c.generation,
                 heartbeat=c.heartbeat,
-                lastTrigger=last_run.created if last_run else None,
+                lastTrigger=c.cron_at or (last_run.created if last_run else None),
                 lastError=last_err.detail if last_err else None,
                 next=next_slot(c),
                 last=last.ended if last else None,
-                live=os.getenv("ENABLE_LIVE") == "true",
+                live=live_env,
                 employers=list(mapping()),
                 today=midnight(c.data),
                 pending=active_tasks,
@@ -717,9 +804,22 @@ def state():
                 completedTasks=completed_tasks,
                 failedTasks=failed_tasks,
                 stuckTasks=stuck_tasks,
+                tasks=recent_tasks,
+                whyStopped=why_stopped,
+                whyRunDisabled=why_run_disabled,
+                rejectionReasons=top_rejections,
+                sourceStats=sorted(src_stats.values(), key=lambda x: -x["discovered"]),
+                liveChecklist=live_checklist,
+                gmailReadiness=dict(
+                    connected=bool(account),
+                    email=gmail_email,
+                    ownerMatch=bool(gmail_email and owner_env and gmail_email.lower() == owner_env),
+                    hasRefresh=bool(account and account.tokens.get("refresh_token")),
+                ),
+                dailyReport=report(s, 1),
                 dbHealthy=db_ok,
                 dailySummary=daily_summary,
-                gmailEmail=account.tokens.get("email") if account else None,
+                gmailEmail=gmail_email,
             ),
             sources=capabilities({x.name: x for x in s.query(Source)}, s.get(Integration, 1).config),
             resumes=[dict(id=x.id, name=x.name, created=x.created, **x.extracted) for x in s.query(Resume)],

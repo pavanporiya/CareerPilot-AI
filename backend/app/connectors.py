@@ -1,12 +1,13 @@
 """Read-only discovery. Only configured employer feeds can be trusted for outbound work."""
 
 import os, re, json, html, httpx, time
+import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, field_validator, ConfigDict
 from typing import Literal
 from .matching import safe_url, timestamp
 
-MANUAL = "LinkedIn Jobs|Naukri|Indeed|Internshala|Foundit|Shine|Apna|Hirist|Cutshort|Unstop|Freshersworld|Wellfound|Glassdoor|Remote OK|We Work Remotely|Jobicy|Y Combinator Jobs|Workday|BambooHR|Zoho Recruit|Freshteam".split(
+MANUAL = "LinkedIn Jobs|Naukri|Indeed|Internshala|Foundit|Shine|Apna|Hirist|Cutshort|Unstop|Freshersworld|Wellfound|Glassdoor|Y Combinator Jobs|Workday|BambooHR|Zoho Recruit|Freshteam".split(
     "|"
 )
 
@@ -63,33 +64,82 @@ def clean(x):
     return " ".join(re.sub(r"<[^>]+>", " ", html.unescape(x or "")).split())
 
 
-def fetch(url, params=None, headers=None):
+def fetch(url, params=None, headers=None, raw_text=False):
     safe_url(url)
-    with httpx.stream("GET", url, params=params, headers=headers, timeout=14, follow_redirects=False) as r:
+    hdrs = {"User-Agent": "CareerPilotAI/1.0 (+https://github.com/pavanporiya)"}
+    if headers:
+        hdrs.update(headers)
+    with httpx.stream("GET", url, params=params, headers=hdrs, timeout=14, follow_redirects=False) as r:
         r.raise_for_status()
         buf = bytearray()
         for chunk in r.iter_bytes():
             buf.extend(chunk)
             if len(buf) > 12000000:
                 raise ValueError("Listing response too large")
-        return json.loads(buf)
+        return buf.decode("utf-8", errors="replace") if raw_text else json.loads(buf)
+
+
+def _extract_salary(salary_str, desc):
+    text = f"{salary_str or ''} {desc or ''}"
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:[-–to]+\s*\d+(?:\.\d+)?\s*)?\blpa\b", text, re.I)
+    if m:
+        return float(m.group(1)), "LPA"
+    m = re.search(r"(?:₹|rs\.?|inr)\s*(\d[\d,]{3,8})\s*(?:/|\s*per\s*)?(month|mo|annum|year|yr)?", text, re.I)
+    if m:
+        val = float(m.group(1).replace(",", ""))
+        unit = "INR/month" if (m.group(2) or "").lower().startswith("mo") or val < 100000 else "INR/year"
+        return val, unit
+    m = re.search(r"\$\s*(\d[\d,]{3,7})\s*(?:/|\s*per\s*)?(year|yr|annum|hr|hour)?", text, re.I)
+    if m:
+        val = float(m.group(1).replace(",", ""))
+        u = (m.group(2) or "").lower()
+        unit = "USD/hour" if u in ("hr", "hour") or val < 500 else "USD/year"
+        return val, unit
+    return None, "INR/year"
+
+
+def _extract_email(desc):
+    m = re.search(
+        r"(?:apply|submit|send|mail|share|reach out|email).{0,100}?([\w.+-]+@[\w.-]+\.[a-z]{2,})",
+        desc,
+        re.I | re.S,
+    )
+    if not m:
+        return ""
+    addr = m.group(1).lower()
+    domain = addr.split("@")[1]
+    if domain in {"gmail.com", "outlook.com", "yahoo.com", "hotmail.com", "proton.me", "icloud.com", "aol.com"}:
+        return ""
+    return addr
 
 
 def listing(company, title, loc, url, desc, date=None, ref="", mode="", salary=""):
     desc = clean(desc)[:24000]
+    combined = f"{title} {loc or ''} {desc}".lower()
     mode = (
         mode
         if mode in ["Remote", "On-site", "Hybrid"]
-        else next((k for k in ("Hybrid", "Remote", "On-site") if k.lower() in (loc or "").lower()), "")
+        else next(
+            (k for k in ("Hybrid", "Remote", "On-site") if k.lower() in combined),
+            "On-site" if "on site" in combined or "onsite" in combined else "",
+        )
     )
-    typ = next(
-        (
-            k
-            for k in ["Internship", "Full-time", "Part-time", "Contract", "Permanent"]
-            if k.lower() in (title + " " + desc).lower()
-        ),
-        "",
-    )
+    typ = ""
+    if re.search(r"\bintern(?:ship)?\b", combined):
+        typ = "Internship"
+    elif re.search(r"\bfull[- ]?time\b", combined):
+        typ = "Full-time"
+    elif re.search(r"\bpart[- ]?time\b", combined):
+        typ = "Part-time"
+    elif re.search(r"\bcontract\b", combined):
+        typ = "Contract"
+    elif re.search(r"\bpermanent\b", combined):
+        typ = "Permanent"
+    amount, unit = _extract_salary(salary, desc)
+    yrs = None
+    if typ == "Internship" or re.search(r"\b(fresher|entry[- ]level|no experience|graduate trainee)\b", combined):
+        yrs = 0.0
+    email = _extract_email(desc)
     return dict(
         company=company,
         title=title,
@@ -101,6 +151,10 @@ def listing(company, title, loc, url, desc, date=None, ref="", mode="", salary="
         mode=mode,
         type=typ,
         salary=salary or "",
+        amount=amount,
+        unit=unit,
+        years=yrs,
+        email=email,
     )
 
 
@@ -249,6 +303,56 @@ def himalayas(_, query):
         )
 
 
+def remoteok(_, query):
+    data = fetch("https://remoteok.com/api")
+    for x in data[1:] if isinstance(data, list) else []:
+        if not isinstance(x, dict) or not x.get("position") or not x.get("url"):
+            continue
+        yield listing(
+            x.get("company") or "Company",
+            x["position"],
+            x.get("location") or "Worldwide",
+            x["url"],
+            x.get("description") or x["position"],
+            x.get("date") or x.get("epoch"),
+            x.get("id") or x["url"],
+            "Remote",
+            x.get("salary_min") and f"${x['salary_min']}/year" or "",
+        )
+
+
+def jobicy(_, query):
+    data = fetch("https://jobicy.com/api/v2/remote-jobs", {"count": 50, "tag": query.split()[0].lower()})
+    for x in data.get("jobs", []):
+        yield listing(
+            x.get("companyName") or "Company",
+            x["jobTitle"],
+            x.get("jobGeo") or "Worldwide",
+            x["url"],
+            x.get("jobDescription") or x.get("jobExcerpt") or "",
+            x.get("pubDate"),
+            x.get("id") or x["url"],
+            "Remote",
+        )
+
+
+def weworkremotely(_, query):
+    xml_text = fetch("https://weworkremotely.com/remote-jobs.rss", raw_text=True)
+    root = ET.fromstring(xml_text)
+    for item in root.findall("./channel/item")[:60]:
+        raw_title = (item.findtext("title") or "").strip()
+        if ":" in raw_title:
+            comp, title = [p.strip() for p in raw_title.split(":", 1)]
+        else:
+            comp, title = "Company", raw_title
+        link = (item.findtext("link") or "").strip()
+        desc = item.findtext("description") or title
+        pub = item.findtext("pubDate")
+        loc = item.findtext("region") or "Worldwide"
+        if link and title:
+            yield listing(comp, title, loc, link, desc, pub, link, "Remote")
+
+
 def employer(org, _):
     cfg = mapping()[org]
     if urlsplit(cfg["feed"]).hostname != org:
@@ -267,6 +371,9 @@ CONNECT = {
     "Remotive": remotive,
     "Arbeitnow": arbeitnow,
     "Himalayas": himalayas,
+    "Remote OK": remoteok,
+    "Jobicy": jobicy,
+    "We Work Remotely": weworkremotely,
     "Greenhouse": greenhouse,
     "Lever": lever,
     "Ashby": ashby,

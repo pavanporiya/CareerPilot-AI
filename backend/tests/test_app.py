@@ -613,3 +613,65 @@ def test_gmail_send_test(client, monkeypatch):
     monkeypatch.setattr(gmail.httpx, "post", lambda *a, **kw: FakeResp())
     r = client.post("/api/gmail/test", json={})
     assert r.is_success and r.json()["message"] == "msg_123"
+
+
+def test_matching_variations_and_reevaluate(client):
+    prefs = {**DEFAULT["preferences"], "unknownSalary": "Allow"}
+    j = listing(
+        company="Acme Analytics",
+        title="Data & Business Analyst",
+        url="https://boards.greenhouse.io/acme/jobs/123",
+        location="Remote - India",
+        mode="Remote",
+        type="Full-time",
+        amount=None,
+        years=None,
+        description="Bachelor's degree in CS. Experience of 0-2 years in SQL and Python. Send resume to careers@acmeanalytics.com.",
+        email="careers@acmeanalytics.com",
+    ).model_dump()
+    m = evaluate(j, DEFAULT["profile"], prefs)
+    assert m["eligible"] and m["score"] >= 80
+    assert matching.valid_mail(j)
+    assert matching.timestamp("Mon, 21 Dec 2026 10:00:00 +0000") is not None
+
+    with Session() as s:
+        aid = ingest(s, listing(amount=None))
+        assert not s.query(Match).filter_by(job=aid).one().eligible
+        s.get(Pref, 1).data = prefs
+        s.commit()
+    res = client.post("/api/jobs/reevaluate", json={})
+    assert res.is_success and res.json()["eligible"] == 1
+
+
+def test_task_startup_recovery_and_revoke(client, monkeypatch):
+    with Session() as s:
+        s.add(Task(slot="old-run", name="discover", state="Running", attempts=1, lease=time.time() + 500, generation=0, updated=time.time() - 10))
+        s.add(Task(slot="stale-q", name="mail", state="Queued", attempts=0, generation=99))
+        s.commit()
+    with Session() as s:
+        scheduler._BOOT_TIME = time.time()
+        n = scheduler.recover_tasks(s, on_startup=True)
+        s.commit()
+        assert n == 2
+        assert s.query(Task).filter_by(slot="old-run").one().state == "Queued"
+        assert s.query(Task).filter_by(slot="stale-q").one().state == "Cancelled"
+
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    with Session() as s:
+        activate(s)
+    assert client.post("/api/answer", json=dict(question="Notice period", answer="Immediate")).is_success
+    with Session() as s:
+        assert not s.get(Control, 1).sandbox
+    assert client.post("/api/control/revoke", json={}).is_success
+    st = client.get("/api/state").json()["control"]
+    assert st["sandbox"] is True and st["state"] == "Running"
+
+
+def test_connector_extractors():
+    from backend.app.connectors import _extract_salary, _extract_email, listing as mk_listing
+    assert _extract_salary("4-6 LPA", "") == (4.0, "LPA")
+    assert _extract_salary("", "Stipend ₹20,000/month") == (20000.0, "INR/month")
+    assert _extract_email("Apply by sending CV to jobs@acme.io") == "jobs@acme.io"
+    assert _extract_email("Send CV to hr@gmail.com") == ""
+    row = mk_listing("Acme", "Data Analyst Intern", "Ahmedabad", "https://acme.io/1", "Full time SQL internship. Send resume to hr@acme.io", salary="5 LPA")
+    assert row["type"] == "Internship" and row["amount"] == 5.0 and row["email"] == "hr@acme.io"

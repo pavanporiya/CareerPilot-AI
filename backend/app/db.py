@@ -142,6 +142,7 @@ class Control(Owned):
     state = C(S, default="Stopped")
     generation = C(I, default=0)
     heartbeat = C(F)
+    cron_at = C(F)
     started = C(F)
 
 
@@ -300,6 +301,9 @@ class Task(Owned):
     attempts = C(I, default=0)
     lease = C(F)
     generation = C(I)
+    error = C(Text)
+    started = C(F)
+    ended = C(F)
 
 
 class Report(Owned):

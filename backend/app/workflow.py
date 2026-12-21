@@ -155,12 +155,16 @@ def discover():
     with Session() as s:
         config = s.get(Integration, 1).config
         roles = preferences(s)["roles"]
-        query = roles[0] if roles else "analyst"
+        queries = list(dict.fromkeys(roles[:3])) or ["Data Analyst"]
+        eligible_count = s.query(Match).filter_by(eligible=True).count()
+        target_limit = s.get(Control, 1).data.get("limit", 20)
+        query_sources = {"Remotive", "Jobicy", "Adzuna", "JSearch"}
         for name, arg in config.items():
             if not arg or name not in CONNECT:
                 continue
             src = source(s, name)
-            if src.checked and time.time() - src.checked < (21600 if name == "Remotive" else 1800):
+            cooldown = 3600 if (name == "Remotive" and eligible_count < target_limit) else (21600 if name == "Remotive" else 1800)
+            if src.checked and time.time() - src.checked < cooldown:
                 continue
             src.checked = time.time()
             src.status = "Checking"
@@ -169,16 +173,18 @@ def discover():
                 total = 0
                 skipped = 0
                 args = list(mapping()) if name == "Employer" else arg.split(",") if name in BOARDS else [""]
+                search_terms = queries if name in query_sources else [queries[0]]
                 for org in args[:10]:
-                    for raw in CONNECT[name](org.strip(), query):
-                        try:
-                            item = Listing(**raw)
-                        except ValueError:
-                            skipped += 1
-                            continue
-                        if ingest(s, item, name, name == "Employer"):
-                            total += 1
-                        s.commit()
+                    for q in search_terms:
+                        for raw in CONNECT[name](org.strip(), q):
+                            try:
+                                item = Listing(**raw)
+                            except ValueError:
+                                skipped += 1
+                                continue
+                            if ingest(s, item, name, name == "Employer"):
+                                total += 1
+                            s.commit()
                 src.status = f"{total} new • {skipped} invalid"
                 log(s, name + " • " + src.status)
             except Exception as e:
@@ -249,6 +255,13 @@ def verify_listing(j):
         return False
     if j.get("deadline") and j["deadline"] < time.time():
         return False
+    try:
+        import httpx
+        r = httpx.head(j["url"], timeout=6, follow_redirects=True)
+        if r.status_code in (404, 410):
+            return False
+    except Exception:
+        pass
     return valid_mail(j) and risk(j) == "Low Risk"
 
 

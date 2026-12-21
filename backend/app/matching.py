@@ -1,5 +1,6 @@
 import hashlib, re, time, math
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from datetime import datetime, timezone
 
@@ -22,12 +23,17 @@ def company_key(t):
 
 def title_key(t):
     t = re.sub(
-        r"\b(?:jr|junior|entry level|associate|trainee|fresher|hiring|remote|hybrid|onsite)\b", "", norm(t)
+        r"\b(?:jr|junior|entry level|associate|trainee|fresher|hiring|remote|hybrid|onsite|graduate|new grad)\b",
+        "",
+        norm(t),
     )
     return " ".join(
         t.replace("business intelligence", "bi")
         .replace("powerbi", "power bi")
         .replace("internship", "intern")
+        .replace("management information system", "mis")
+        .replace("data science", "data scientist")
+        .replace("data engineering", "data engineer")
         .split()
     )
 
@@ -62,9 +68,17 @@ def timestamp(t):
     if not t:
         return None
     if isinstance(t, (float, int)):
-        return t / 1000 if t > 1e11 else t
-    d = datetime.fromisoformat(t.replace("Z", "+00:00"))
-    return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+        return t / 1000 if t > 1e11 else float(t)
+    s = str(t).strip()
+    if s.isdigit():
+        n = float(s)
+        return n / 1000 if n > 1e11 else n
+    try:
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        d = parsedate_to_datetime(s)
+        return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
 
 
 def similar(a, b):
@@ -130,18 +144,25 @@ def risk(j):
 
 
 def valid_mail(j):
-    addr = j.get("email", "").lower()
+    addr = j.get("email", "").lower().strip()
     if not re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", addr):
         return False
     domain = addr.split("@")[1]
-    host = urlsplit(j["url"]).hostname
-    if domain in {"gmail.com", "outlook.com", "yahoo.com", "hotmail.com", "proton.me"} or not (
-        host == domain or host.endswith("." + domain)
-    ):
+    host = (urlsplit(j["url"]).hostname or "").lower()
+    free = {"gmail.com", "outlook.com", "yahoo.com", "hotmail.com", "proton.me", "icloud.com", "aol.com"}
+    if domain in free:
+        return False
+    comp = company_key(j.get("company", "")).replace(" ", "")
+    domain_root = domain.split(".")[0]
+    host_ok = host == domain or host.endswith("." + domain)
+    comp_ok = bool(comp and len(comp) >= 3 and (comp in domain_root or domain_root in comp))
+    if not (host_ok or comp_ok):
         return False
     return bool(
         re.search(
-            r"(?:apply|submit|send|mail|share).{0,100}(?<![\w.+-])" + re.escape(addr) + r"(?![\w.-]*\w)",
+            r"(?:apply|submit|send|mail|share|reach out|email).{0,120}(?<![\w.+-])"
+            + re.escape(addr)
+            + r"(?![\w.-]*\w)",
             j["description"].lower(),
             re.S,
         )
@@ -175,8 +196,21 @@ def evaluate(j, p, f, now=None):
         rejected.append("Excluded title")
     if company_key(j["company"]) in [company_key(k) for k in f["blocked"]]:
         rejected.append("Blocked company")
-    primary = any(contains(title, title_key(k)) for k in f["roles"])
-    secondary = any(contains(title, title_key(k)) for k in f["secondary"])
+    def role_matches(target_roles):
+        job_words = set(title.split())
+        for k in target_roles:
+            tk = title_key(k)
+            if not tk:
+                continue
+            if contains(title, tk):
+                return True
+            words = set(tk.split())
+            if len(words) >= 2 and words.issubset(job_words):
+                return True
+        return False
+
+    primary = role_matches(f["roles"])
+    secondary = role_matches(f["secondary"])
     if not (primary or secondary) or re.search(
         r"\b(training program|training course|sales executive|placement program|bootcamp|paid course)\b", t
     ):
@@ -185,7 +219,7 @@ def evaluate(j, p, f, now=None):
         rejected.append("Work mode excluded")
     if kind and kind not in f["types"]:
         rejected.append("Employment type excluded")
-    if not mode or not kind:
+    if not mode and not kind:
         review.append("Confirm work mode and employment type")
     if not j.get("published"):
         review.append("Posting date unavailable")
@@ -199,16 +233,26 @@ def evaluate(j, p, f, now=None):
         or re.search("vacancy closed|applications (?:are )?closed|no longer accepting", body)
     ):
         rejected.append("Vacancy closed")
-    domestic = any(
-        contains(loc, k) for k in ("India", p.get("country", ""), p.get("city", ""), *f["locations"])
+    in_india = bool(re.search(r"\bindia\b", loc, re.I)) and not bool(re.search(r"\bindiana\b", loc, re.I))
+    domestic = (
+        in_india
+        or any(contains(loc, k) for k in (p.get("country", ""), p.get("city", ""), *f["locations"]))
     ) and not contains(loc, "international")
     anywhere = any(contains(loc, k) for k in ["worldwide", "anywhere", "global", "international remote"])
     if domestic and not f["domestic"] or anywhere and not f["international"]:
         rejected.append("Region excluded")
-    local = any(contains(loc, x) for x in f["locations"]) or (
-        domestic and ("Pan India" in f["locations"] or (mode == "Remote" and "Remote India" in f["locations"]))
-    ) or (
-        mode == "Remote" and anywhere and "International Remote" in f["locations"]
+    local = (
+        any(contains(loc, x) for x in f["locations"])
+        or (
+            domestic
+            and (
+                "Pan India" in f["locations"]
+                or "India" in f["locations"]
+                or (mode == "Remote" and "Remote India" in f["locations"])
+                or (in_india and p.get("country", "").lower() == "india")
+            )
+        )
+        or (mode == "Remote" and anywhere and "International Remote" in f["locations"])
     )
     if not local:
         if not loc or mode == "Remote":
@@ -220,16 +264,23 @@ def evaluate(j, p, f, now=None):
         r"(?<![\d.])(\d{1,2})\s*(?:\+|[-–]\s*\d+|to\s+\d+)?\s*(?:years?|yrs?)\b(?:.{0,28}(?:experience|exp\b|working|in\b)|(?=\s*$))",
         body,
     )
-    if found:
-        yrs = max([yrs or 0, *map(int, found)])
-    if yrs is None and re.search("fresher|entry.level|no experience", body):
+    found_rev = re.findall(
+        r"\b(?:experience|exp)\b.{0,24}?(?<![\d.])(\d{1,2})\s*(?:\+|[-–]\s*\d+|to\s+\d+)?\s*(?:years?|yrs?)\b",
+        body,
+    )
+    all_yrs = [*map(int, found), *map(int, found_rev)]
+    if all_yrs:
+        yrs = max([yrs or 0, *all_yrs])
+    if yrs is None and (
+        intern or re.search(r"\b(fresher|entry[- ]level|no experience|graduate trainee|new grad)\b", body)
+    ):
         yrs = 0
     actual = p.get("years", "")
     if yrs is not None and (
         yrs > f["maxYears"] or (str(actual).replace(".", "", 1).isdigit() and yrs > float(actual))
     ):
         rejected.append("Required experience exceeds limit")
-    elif yrs is None or (yrs and not str(actual).replace(".", "", 1).isdigit()):
+    elif yrs is None and p.get("level") != "Fresher":
         review.append("Verify required experience")
     required = j.get("degree", "")
     degree = re.search(
@@ -237,22 +288,32 @@ def evaluate(j, p, f, now=None):
     )
     if degree and not required:
         required = degree[1]
+    held = norm(p.get("highest", ""))
+
+    def has_degree(deg_text):
+        d = norm(deg_text)
+        return (
+            contains(held, d)
+            or (d.startswith("bachelor") and held in ["bca", "bsc", "btech", "b tech", "be", "ba", "bcom"])
+            or (d.startswith("master") and held in ["mca", "msc", "mtech", "m tech", "mba"])
+        )
+
     if required:
-        held = norm(p.get("highest", ""))
-        if not (
-            contains(held, required)
-            or (norm(required).startswith("bachelor") and held in ["bca", "bsc", "btech", "be", "ba"])
-            or (norm(required).startswith("master") and held in ["mca", "msc", "mtech", "mba"])
-        ):
+        if not has_degree(required):
             rejected.append("Required degree not confirmed")
-    elif re.search(r"\b(degree|bachelor|master|phd|b\.?tech|diploma)\b", body):
+    elif re.search(r"\b(ph\.?d|mba|masters?)\b", body) and not has_degree(
+        re.search(r"\b(ph\.?d|mba|masters?)\b", body)[1]
+    ):
         review.append("Check degree requirement")
     year = j.get("graduation") or next(
         iter(re.findall(r"\b(20\d\d) (?:graduates?|batch|passouts?) only", body)), ""
     )
     if year and str(year) != str(p.get("graduation")):
         rejected.append("Graduation year mismatch")
-    if j.get("authorization") or re.search("work authori[sz]|sponsorship|visa|citizen|right to work", body):
+    if j.get("authorization") or re.search(
+        r"\b(?:must be authorized to work|requires? work authori[sz]ation|no (?:visa )?sponsorship|citizen(?:ship)? required|us citizen|green card)\b",
+        body,
+    ):
         if p.get("authorization", "").lower() == "no" or (
             re.search("no (?:visa )?sponsorship", body) and p.get("visa", "").lower() == "yes"
         ):
@@ -291,11 +352,11 @@ def evaluate(j, p, f, now=None):
     parts = dict(
         skills=round(30 * len(hit) / max(1, len(requested))),
         role=20 if primary else 17,
-        experience=15 if yrs is not None else 0,
+        experience=15 if yrs is not None else (10 if p.get("level") == "Fresher" else 0),
         education=10 if not any("degree" in x for x in review) else 0,
-        salary=10 if val is not None else 0,
+        salary=10 if val is not None else (5 if f["unknownSalary"] == "Allow" else 0),
         location=10 if local else 0,
-        mode=5 if mode in modes else 0,
+        mode=5 if (mode in modes or not mode) else 0,
     )
     score = sum(parts.values()) if not rejected else 0
     label = next(

@@ -340,7 +340,9 @@ export function Controls({ ctx, full = false }: any) {
             <b>
               {c.workerOnline
                 ? `Online · ${fmt(c.heartbeat, s.settings.zone)}`
-                : "Offline (no recent heartbeat)"}
+                : c.cronOnline
+                  ? `Cron active · Worker idle`
+                  : "Offline (no recent heartbeat)"}
             </b>
           </div>
           <div className="row split">
@@ -358,7 +360,9 @@ export function Controls({ ctx, full = false }: any) {
             <b>
               API: Online · DB: {c.dbHealthy === false ? "Error" : "Connected"}{" "}
               · Gmail:{" "}
-              {s.gmail ? `Connected (${c.gmailEmail || "owner"})` : "Disconnected"}
+              {s.gmail
+                ? `Ready (${c.gmailEmail || "owner"})`
+                : "Disconnected"}
             </b>
           </div>
           <div className="row split">
@@ -387,6 +391,10 @@ export function Controls({ ctx, full = false }: any) {
               {s.jobs.find((x) => x.status === "Processing")?.title || "Idle"}
             </b>
           </div>
+          {c.whyStopped && <div className="info mt-2">{c.whyStopped}</div>}
+          {c.whyRunDisabled && (
+            <div className="info mt-2">{c.whyRunDisabled}</div>
+          )}
           {c.lastError && (
             <div className="info mt-2">
               Last error: {c.lastError} — Use Recover &amp; retry or check
@@ -400,7 +408,18 @@ export function Controls({ ctx, full = false }: any) {
               ).length
             }{" "}
             eligible · {s.jobs.filter((x) => x.status === "Failed").length}{" "}
-            failed · {c.pending} queued/active tasks
+            failed · {c.pending} queued/active tasks · Success rate:{" "}
+            {s.jobs.filter((x) => x.applied).length
+              ? Math.round(
+                  (s.jobs.filter((x) => x.applied).length * 100) /
+                    Math.max(
+                      1,
+                      s.jobs.filter(
+                        (x) => x.applied || x.status === "Failed",
+                      ).length,
+                    ),
+                ) + "%"
+              : "—"}
           </p>
           <div className="row my-5">
             <B disabled={busy || (c.running ?? 0) > 0} onClick={() => cmd("all")}>
@@ -409,6 +428,15 @@ export function Controls({ ctx, full = false }: any) {
             </B>
             <B variant="outline" disabled={busy} onClick={() => cmd("recover")}>
               Recover &amp; retry
+            </B>
+            <B
+              variant="outline"
+              disabled={busy}
+              onClick={() =>
+                act("jobs/reevaluate", {}, "Existing jobs re-evaluated")
+              }
+            >
+              Re-evaluate jobs
             </B>
             {running ? (
               <B variant="outline" onClick={() => cmd("pause")}>
@@ -439,6 +467,16 @@ export function Controls({ ctx, full = false }: any) {
                 Authorized actions can deliver via Gmail to verified recruitment
                 addresses or approved employer integrations.
               </p>
+              {Array.isArray(c.liveChecklist) && (
+                <div className="facts my-3">
+                  {c.liveChecklist.map((item: any) => (
+                    <div key={item.label}>
+                      <small>{item.label}</small>
+                      <strong>{item.ok ? "Ready" : "Missing"}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
               {!s.verified ? (
                 <B onClick={() => go("profile")}>Confirm profile</B>
               ) : !c.live ? (
@@ -473,15 +511,68 @@ export function Controls({ ctx, full = false }: any) {
                       )
                     }
                   >
-                    Enable Live Automation
+                    Enable Live Mode
                   </B>
                 </>
               )}
             </div>
           ) : (
-            <div className="info">
-              Live authorization active · {s.settings.mode} mode
+            <div className="info row between">
+              <span>Live authorization active · {s.settings.mode} mode</span>
+              <B variant="outline" disabled={busy} onClick={() => cmd("revoke")}>
+                Revoke authorization
+              </B>
             </div>
+          )}
+          {Array.isArray(c.tasks) && c.tasks.length > 0 && (
+            <details className="subbox mt-4" open>
+              <summary>Task queue ({c.tasks.length} recent)</summary>
+              {c.tasks.slice(0, 8).map((t: any) => (
+                <div key={t.id} className="listItem">
+                  <div>
+                    <strong>
+                      #{t.id} · {t.name} · {t.state}
+                    </strong>
+                    <p>
+                      Attempts: {t.attempts}
+                      {t.error ? ` · ${t.error}` : ""}
+                    </p>
+                  </div>
+                  <small>
+                    {fmt(t.ended || t.started || t.created, s.settings.zone)}
+                  </small>
+                </div>
+              ))}
+            </details>
+          )}
+          {Array.isArray(c.rejectionReasons) &&
+            c.rejectionReasons.length > 0 && (
+              <details className="subbox mt-4">
+                <summary>Why jobs were rejected / held</summary>
+                {c.rejectionReasons.map((r: any) => (
+                  <div key={r.reason} className="listItem">
+                    <span>{r.reason}</span>
+                    <strong>{r.count}</strong>
+                  </div>
+                ))}
+              </details>
+            )}
+          {Array.isArray(c.sourceStats) && c.sourceStats.length > 0 && (
+            <details className="subbox mt-4">
+              <summary>Source-wise discovery stats</summary>
+              {c.sourceStats.map((st: any) => (
+                <div key={st.name} className="listItem">
+                  <div>
+                    <strong>{st.name}</strong>
+                    <p>{st.status || "—"}</p>
+                  </div>
+                  <small>
+                    {st.discovered} found · {st.eligible} eligible ·{" "}
+                    {st.applied} applied
+                  </small>
+                </div>
+              ))}
+            </details>
           )}
         </>
       )}

@@ -51,19 +51,23 @@
       "Associate Data Analyst",
       "Business Analyst",
       "Junior Business Analyst",
+      "BI Analyst",
       "Business Intelligence Analyst",
       "Reporting Analyst",
       "MIS Executive",
       "Power BI Developer",
+      "SQL Analyst",
       "SQL Developer",
       "Data Analyst Intern",
-      "Business Analyst Intern"
+      "Business Analyst Intern",
+      "Data Engineering Intern",
+      "Data Science Intern",
+      "Graduate Trainee"
     ],
     "secondary": [
       "Python Developer",
       "Junior Backend Developer",
       "Junior Data Engineer",
-      "Data Engineering Intern",
       "Analytics Associate",
       "Product Analyst"
     ],
@@ -76,6 +80,7 @@
       "Mumbai",
       "Gurugram",
       "Noida",
+      "India",
       "Remote India",
       "International Remote"
     ],
