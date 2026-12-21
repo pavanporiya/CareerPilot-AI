@@ -30,6 +30,7 @@ jobs:
         env:
           ENVIRONMENT: development
           ENABLE_LIVE: "false"
+          REDIS_URL: "memory://"
         run: |
           TMP_DIR=$(mktemp -d)
           export DATA_DIR="$TMP_DIR"
@@ -41,7 +42,7 @@ jobs:
         env:
           ENVIRONMENT: development
           ENABLE_LIVE: "false"
-        run: pytest backend/tests -q
+        run: python -m pytest backend/tests -q
 
   frontend:
     name: Frontend TypeCheck & Build

@@ -356,10 +356,30 @@ export function Controls({ ctx, full = false }: any) {
             <ShieldCheck />
             Services
             <b>
-              DB: Online · Gmail:{" "}
+              API: Online · DB: {c.dbHealthy === false ? "Error" : "Connected"}{" "}
+              · Gmail:{" "}
               {s.gmail ? `Connected (${c.gmailEmail || "owner"})` : "Disconnected"}
             </b>
           </div>
+          <div className="row split">
+            <Activity />
+            Tasks
+            <b>
+              {c.pending ?? 0} pending · {c.completedTasks ?? 0} completed ·{" "}
+              {c.failedTasks ?? 0} failed · {c.stuckTasks ?? 0} stuck
+            </b>
+          </div>
+          {c.dailySummary && (
+            <div className="row split">
+              <CalendarDays />
+              Today
+              <b>
+                {c.dailySummary.discovered} discovered ·{" "}
+                {c.dailySummary.eligible} eligible · {c.dailySummary.applied}{" "}
+                applied · {c.dailySummary.failed} failed
+              </b>
+            </div>
+          )}
           <div className="row split">
             <Timer />
             Current job

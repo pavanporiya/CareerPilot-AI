@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response, UploadFile, HTTPException, BackgroundTasks
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.exceptions import RequestValidationError
+from sqlalchemy import text
 from .scheduler import enqueue, next_slot, drain, drain_all, tick, recover_tasks
 from .workflow import *
 from .matching import key_for, DANGER, safe_url
@@ -15,6 +16,12 @@ from . import gmail, writing
 @asynccontextmanager
 async def lifespan(app):
     init()
+    try:
+        with Session() as s:
+            recover_tasks(s, retry_failed=False)
+            s.commit()
+    except Exception:
+        pass
     yield
 
 
@@ -536,7 +543,7 @@ def export(ext: str, ids: str = ""):
 
 
 @app.post("/api/cron/tick")
-def cron_tick(request: Request):
+def cron_tick(request: Request, bg: BackgroundTasks):
     secret_val = os.getenv("CRON_SECRET", "").strip()
     if not secret_val:
         error("CRON_SECRET not configured", 503)
@@ -545,8 +552,8 @@ def cron_tick(request: Request):
     if not provided or not secrets.compare_digest(provided.encode(), secret_val.encode()):
         error("Unauthorized cron trigger", 401)
     tick()
-    processed = drain_all(12)
-    return {"ok": True, "processed": processed}
+    bg.add_task(drain_all, 12)
+    return {"ok": True, "queued": True}
 
 
 @app.post("/api/gmail/test")
@@ -648,6 +655,26 @@ def state():
         last_err = s.query(Error).order_by(Error.id.desc()).first()
         active_tasks = s.query(Task).filter(Task.state.in_(["Queued", "Running"])).count()
         running_tasks = s.query(Task).filter_by(state="Running").count()
+        completed_tasks = s.query(Task).filter_by(state="Completed").count()
+        failed_tasks = s.query(Task).filter_by(state="Failed").count()
+        now = time.time()
+        stuck_tasks = s.query(Task).filter(
+            ((Task.state == "Running") & ((Task.lease < now) | (Task.updated < now - 900)))
+            | ((Task.state == "Queued") & (Task.created < now - 900))
+        ).count()
+        try:
+            s.execute(text("SELECT 1"))
+            db_ok = True
+        except Exception:
+            db_ok = False
+        today_ts = midnight(c.data)
+        today_jobs = s.query(Application, Match).join(Match, Match.job == Application.job).all()
+        daily_summary = dict(
+            discovered=sum(1 for a, _ in today_jobs if a.created >= today_ts),
+            eligible=sum(1 for a, m in today_jobs if a.created >= today_ts and m.eligible),
+            applied=sum(1 for a, _ in today_jobs if a.applied and a.applied >= today_ts),
+            failed=sum(1 for a, _ in today_jobs if a.status == "Failed" and a.updated >= today_ts),
+        )
         hb_ok = bool(c.heartbeat and time.time() - c.heartbeat < 1200)
         if c.state == "Paused":
             truthful = "Paused"
@@ -687,6 +714,11 @@ def state():
                 today=midnight(c.data),
                 pending=active_tasks,
                 running=running_tasks,
+                completedTasks=completed_tasks,
+                failedTasks=failed_tasks,
+                stuckTasks=stuck_tasks,
+                dbHealthy=db_ok,
+                dailySummary=daily_summary,
                 gmailEmail=account.tokens.get("email") if account else None,
             ),
             sources=capabilities({x.name: x for x in s.query(Source)}, s.get(Integration, 1).config),

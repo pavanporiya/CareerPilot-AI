@@ -551,6 +551,9 @@ def test_cron_tick_and_recovery(client, monkeypatch):
     st = client.get("/api/state").json()["control"]
     assert st["heartbeat"] is not None
     assert st["workerOnline"] is True
+    assert st["dbHealthy"] is True
+    assert "completedTasks" in st and "failedTasks" in st and "stuckTasks" in st
+    assert "dailySummary" in st
 
     # Simulate stuck Running task with expired lease
     with Session() as s:
