@@ -1,9 +1,12 @@
-"""Database outbox shared by the local loop and Celery Beat."""
+"""Database outbox shared by the local loop, FastAPI background tasks, and cloud cron."""
 
-import os, time, uuid
+import os, threading, time, uuid
 from datetime import datetime, timedelta
+from sqlalchemy import or_
 from .workflow import *
 from . import gmail
+
+_drain_lock = threading.Lock()
 
 
 def next_slot(c):
@@ -12,7 +15,7 @@ def next_slot(c):
     now = now_local(c.data)
     for add in range(8):
         d = now + timedelta(days=add)
-        if not c.data["weekends"] and d.weekday() >= 5:
+        if not c.data.get("weekends", True) and d.weekday() >= 5:
             continue
         for name, stamp in sorted(c.data["schedule"].items(), key=lambda pair: pair[1]):
             when = d.replace(hour=int(stamp[:2]), minute=int(stamp[3:]), second=0, microsecond=0)
@@ -25,21 +28,51 @@ def enqueue(s, name, slot=None):
     s.add(Task(slot=slot or str(uuid.uuid4()), name=name, state="Queued", generation=c.generation))
 
 
+def recover_tasks(s, retry_failed=False):
+    now = time.time()
+    recovered = 0
+    for a in s.query(Application).filter(
+        Application.status == "Processing", Application.reserved < now - 900
+    ):
+        a.status = "Verification Required"
+        a.reason = "Worker interrupted • check confirmation"
+        log(s, a.reason, a.id, True)
+        recovered += 1
+    for task in s.query(Task).filter(
+        Task.state == "Running", or_(Task.lease < now, Task.updated < now - 900)
+    ):
+        if task.attempts < 3:
+            task.state = "Queued"
+            task.lease = None
+        else:
+            task.state = "Failed"
+            s.add(Error(detail=f"{task.name}: exceeded max retry attempts"))
+        recovered += 1
+    for run in s.query(Run).filter(Run.state == "Running", Run.created < now - 900):
+        run.state = "Failed"
+        run.ended = now
+    if retry_failed:
+        for task in s.query(Task).filter(Task.state == "Failed", Task.created >= now - 86400):
+            task.state = "Queued"
+            task.attempts = 0
+            task.lease = None
+            recovered += 1
+        for a in s.query(Application).filter(Application.status == "Failed", Application.closed == False):
+            a.status = "Queued"
+            a.reason = "Queued for retry"
+            recovered += 1
+    return recovered
+
+
 def tick():
     with Session() as s:
         lock(s)
         c = s.get(Control, 1)
-        c.heartbeat = time.time()
+        now = time.time()
+        c.heartbeat = now
         local = now_local(c.data)
-        for a in s.query(Application).filter(
-            Application.status == "Processing", Application.reserved < time.time() - 900
-        ):
-            a.status = "Verification Required"
-            a.reason = "Worker interrupted • check confirmation"
-            log(s, a.reason, a.id, True)
-        for task in s.query(Task).filter(Task.state == "Running", Task.lease < time.time()):
-            task.state = "Queued" if task.attempts < 3 else "Failed"
-        if c.state == "Running" and (c.data["weekends"] or local.weekday() < 5):
+        recover_tasks(s, retry_failed=False)
+        if c.state == "Running" and (c.data.get("weekends", True) or local.weekday() < 5):
             for name, stamp in c.data["schedule"].items():
                 slot = local.date().isoformat() + "/" + name
                 when = local.replace(hour=int(stamp[:2]), minute=int(stamp[3:]), second=0, microsecond=0)
@@ -75,7 +108,9 @@ def generate():
 
 
 def perform(name, gen):
-    if name in ("discover", "refresh", "all"):
+    with Session() as s:
+        settings = s.get(Control, 1).data
+    if name in ("discover", "refresh", "all") and settings.get("discoverEnabled", True):
         discover()
     if name in ("analyze", "deduplicate", "rank", "apply", "remaining", "all"):
         with Session() as s:
@@ -90,9 +125,10 @@ def perform(name, gen):
                 .filter(Application.status.in_(PENDING))
             )
             if name == "analyze":
-                for a, j, m in q:
-                    if not a.question:
-                        score(s, j, a, m)
+                if settings.get("matchEnabled", True):
+                    for a, j, m in q:
+                        if not a.question:
+                            score(s, j, a, m)
                 s.commit()
                 return
             rows = sorted(
@@ -114,14 +150,14 @@ def perform(name, gen):
             except Exception as e:
                 with Session() as s:
                     a = s.get(Application, aid)
-                    if not a.applied and not a.reserved:
+                    if a and not a.applied and not a.reserved:
                         a.status = "Failed"
                         a.reason = "Preparation failed"
                     log(s, "Check application • " + type(e).__name__, aid, True)
                     s.commit()
     if name in ("mail", "all"):
         with Session() as s:
-            if s.get(Mail, 1):
+            if s.get(Mail, 1) and s.get(Control, 1).data.get("interviewTracking", True):
                 gmail.sync(s)
         followups()
     if name in ("report", "all"):
@@ -131,41 +167,65 @@ def perform(name, gen):
 def drain():
     with Session() as s:
         lock(s)
-        task = s.query(Task).filter_by(state="Queued").order_by(Task.id).first()
+        now = time.time()
+        c = s.get(Control, 1)
+        c.heartbeat = now
+        task = (
+            s.query(Task)
+            .filter(Task.state == "Queued", or_(Task.lease == None, Task.lease <= now))
+            .order_by(Task.id)
+            .first()
+        )
         if not task:
+            s.commit()
             return False
-        if task.generation != s.get(Control, 1).generation:
+        if task.generation != c.generation:
             task.state = "Cancelled"
             s.commit()
             return True
         task.state = "Running"
         task.attempts += 1
-        task.lease = time.time() + 1800
+        task.lease = now + 600
         run = Run(name=task.name, state="Running")
         s.add(run)
         s.commit()
         try:
             perform(task.name, task.generation)
             run.state = task.state = "Completed"
+            task.lease = None
         except Exception as exc:
             s.rollback()
             run.state = "Failed"
-            task.state = (
-                "Queued" if task.name in ("mail", "analyze", "rank") and task.attempts < 3 else "Failed"
-            )
-            s.add(Error(detail=type(exc).__name__))
+            retry = task.name in ("mail", "analyze", "rank", "discover", "report") and task.attempts < 3
+            task.state = "Queued" if retry else "Failed"
+            task.lease = time.time() + (60 * (2**task.attempts)) if retry else None
+            detail = f"{task.name}: {type(exc).__name__}"
+            s.add(Error(detail=detail))
             log(s, "Check " + task.name + " • " + type(exc).__name__, notice=True)
         run.ended = time.time()
+        s.get(Control, 1).heartbeat = run.ended
         log(s, task.name.title() + " • " + run.state)
         s.commit()
         return True
 
 
+def drain_all(max_tasks=12):
+    if not _drain_lock.acquire(blocking=False):
+        return 0
+    count = 0
+    try:
+        for _ in range(max_tasks):
+            if not drain():
+                break
+            count += 1
+    finally:
+        _drain_lock.release()
+    return count
+
+
 def cycle():
     tick()
-    for _ in range(12):
-        if not drain():
-            break
+    drain_all(12)
 
 
 if __name__ == "__main__":

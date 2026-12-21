@@ -539,3 +539,74 @@ def test_discovery_mock(monkeypatch):
     with Session() as s:
         assert s.query(Job).count() == 1
         assert not s.query(Job).one().details["trusted"]
+
+
+def test_cron_tick_and_recovery(client, monkeypatch):
+    monkeypatch.setenv("CRON_SECRET", "test-cron-secret-123")
+    with TestClient(app) as anon:
+        assert anon.post("/api/cron/tick").status_code == 401
+        assert anon.post("/api/cron/tick", headers={"Authorization": "Bearer wrong"}).status_code == 401
+        r = anon.post("/api/cron/tick", headers={"Authorization": "Bearer test-cron-secret-123"})
+        assert r.status_code == 200 and r.json()["ok"]
+    st = client.get("/api/state").json()["control"]
+    assert st["heartbeat"] is not None
+    assert st["workerOnline"] is True
+
+    # Simulate stuck Running task with expired lease
+    with Session() as s:
+        s.add(Task(slot="stuck-1", name="discover", state="Running", attempts=1, lease=time.time() - 100, generation=0))
+        s.commit()
+    assert client.post("/api/control/recover", json={}).is_success
+    with Session() as s:
+        t = s.query(Task).filter_by(slot="stuck-1").one()
+        assert t.state in ("Queued", "Completed")
+
+
+def test_persistent_session_and_logout_all(client):
+    with Session() as s:
+        row = s.query(Auth).filter_by(kind="session").one()
+        assert row.expires - time.time() > 20 * 86400
+        # Simulate near-expiry to trigger rolling renewal
+        row.expires = time.time() + 86400
+        s.commit()
+    assert client.get("/api/state").is_success
+    with Session() as s:
+        row = s.query(Auth).filter_by(kind="session").one()
+        assert row.expires - time.time() > 25 * 86400
+    assert client.post("/api/logout/all", json={}).is_success
+    assert client.get("/api/state").status_code == 401
+
+
+def test_verified_email_channel_and_answer_normalization():
+    with Session() as s:
+        c = s.get(Control, 1)
+        c.data = {**c.data, "email": True}
+        j = listing().model_dump()
+        j["trusted"] = False
+        assert channel(j, c) == "email"
+    assert matching.key_for("Why do you want to work with us?") == matching.key_for(
+        "Why do you want to join our company?"
+    )
+
+
+def test_gmail_send_test(client, monkeypatch):
+    monkeypatch.setenv("OWNER_EMAIL", "pavanporiya@gmail.com")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "cid")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "csec")
+    with Session() as s:
+        s.merge(Mail(id=1, tokens={"refresh_token": "rtok", "email": "pavanporiya@gmail.com"}))
+        s.commit()
+    monkeypatch.setattr(gmail, "headers", lambda: {"Authorization": "Bearer access"})
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return self
+
+        def json(self):
+            return {"id": "msg_123", "threadId": "thr_123"}
+
+    monkeypatch.setattr(gmail.httpx, "post", lambda *a, **kw: FakeResp())
+    r = client.post("/api/gmail/test", json={})
+    assert r.is_success and r.json()["message"] == "msg_123"

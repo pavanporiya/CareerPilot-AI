@@ -159,10 +159,14 @@ const nums = {
 };
 const toggles = {
   weekends: "Run on weekends",
+  discoverEnabled: "Job discovery",
+  matchEnabled: "AI matching",
   tailor: "Tailor resumes",
   letter: "Create cover letters",
   email: "Allow email applications",
+  employerApiEnabled: "Official employer APIs",
   followups: "Follow up by email",
+  interviewTracking: "Interview & reply tracking",
   notify: "Show recruitment notifications",
   reportEmail: "Email daily report",
 };
@@ -574,12 +578,21 @@ export function Integrations({ ctx }: any) {
             </p>
           </div>
           {s.gmail ? (
-            <B
-              variant="outline"
-              onClick={() => act("disconnect", {}, "Gmail disconnected")}
-            >
-              Disconnect
-            </B>
+            <div className="row">
+              <B
+                variant="outline"
+                disabled={ctx.busy}
+                onClick={() => act("gmail/test", {}, "Test email sent to owner")}
+              >
+                Send Test Email
+              </B>
+              <B
+                variant="outline"
+                onClick={() => act("disconnect", {}, "Gmail disconnected")}
+              >
+                Disconnect
+              </B>
+            </div>
           ) : s.google ? (
             <B asChild>
               <a href="/api/oauth/gmail">Connect Gmail</a>

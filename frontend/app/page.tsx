@@ -506,7 +506,7 @@ export default function Home() {
                   Add job
                 </B>
                 <B
-                  disabled={busy || s.control.pending > 0}
+                  disabled={busy || (s.control.running ?? 0) > 0}
                   onClick={() =>
                     act(
                       "control/" + (page === "discover" ? "discover" : "all"),
@@ -516,7 +516,7 @@ export default function Home() {
                   }
                 >
                   <Play fill="currentColor" size={14} />
-                  {s.control.pending ? "Running…" : "Run now"}
+                  {(s.control.running ?? 0) > 0 ? "Running…" : "Run now"}
                 </B>
               </div>
             )}
@@ -560,9 +560,20 @@ export default function Home() {
                       The export includes resume files and private answers. Keep
                       it secure.
                     </p>
-                    <B asChild variant="outline">
-                      <a href="/api/export/json">Export my data</a>
-                    </B>
+                    <div className="row mt-3">
+                      <B asChild variant="outline">
+                        <a href="/api/export/json">Export my data</a>
+                      </B>
+                      <B
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() =>
+                          act("logout/all", {}, "All sessions revoked")
+                        }
+                      >
+                        Revoke all sessions
+                      </B>
+                    </div>
                     <details>
                       <summary>Delete account and local data</summary>
                       <p>

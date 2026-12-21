@@ -16,4 +16,4 @@ COPY backend backend
 COPY migrations migrations
 COPY alembic.ini .
 USER pilot
-CMD ["python","-m","uvicorn","backend.app.main:app","--host","0.0.0.0","--port","8075","--no-access-log"]
+CMD ["sh","-c","alembic upgrade head && python -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8075 --no-access-log"]

@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response, UploadFile, HTTPException, BackgroundTasks
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.exceptions import RequestValidationError
-from .scheduler import enqueue, next_slot, drain
+from .scheduler import enqueue, next_slot, drain, drain_all, tick, recover_tasks
 from .workflow import *
 from .matching import key_for, DANGER, safe_url
 from .connectors import capabilities, attribution
@@ -34,15 +34,34 @@ def error(message, status=400):
     raise HTTPException(status, message)
 
 
-def authenticated(req):
+SESSION_REMEMBER_TTL = 2592000  # 30 days
+SESSION_SHORT_TTL = 43200  # 12 hours
+SESSION_MAX_AGE = 7776000  # 90 days absolute cap
+
+
+def authenticated(req: Request):
+    token = req.cookies.get("pilot", "")
+    if not token:
+        return False
+    now = time.time()
     with Session() as s:
-        return (
+        row = (
             s.query(Auth)
-            .filter_by(kind="session", digest=digest(req.cookies.get("pilot", "")))
-            .filter(Auth.expires > time.time())
+            .filter(
+                Auth.kind.in_(["session", "session_short"]),
+                Auth.digest == digest(token),
+                Auth.expires > now,
+            )
             .first()
-            is not None
         )
+        if not row or row.created + SESSION_MAX_AGE <= now:
+            return False
+        if row.kind == "session" and row.expires - now < 15 * 86400:
+            new_exp = min(now + SESSION_REMEMBER_TTL, row.created + SESSION_MAX_AGE)
+            row.expires = new_exp
+            s.commit()
+            req.state.renew_session = (token, int(new_exp - now))
+        return True
 
 
 def google_ready():
@@ -52,14 +71,15 @@ def google_ready():
 @app.middleware("http")
 async def secure(req: Request, call_next):
     path = req.url.path
-    public = path in ("/api/auth", "/api/login", "/api/health", "/api/oauth/login", "/api/oauth/callback")
-    if req.method != "GET" and (
+    is_cron = path == "/api/cron/tick"
+    public = path in ("/api/auth", "/api/login", "/api/health", "/api/oauth/login", "/api/oauth/callback") or is_cron
+    if not is_cron and req.method != "GET" and (
         req.headers.get("origin") != ORIGIN or req.headers.get("x-careerpilot") != "1"
     ):
         return JSONResponse({"detail": "Check origin and request header"}, 403)
     if int(req.headers.get("content-length", "0") or "0") > 7_000_000:
         return JSONResponse({"detail": "Upload limit exceeded"}, 413)
-    if req.method != "GET" and "content-length" not in req.headers:
+    if not is_cron and req.method != "GET" and "content-length" not in req.headers:
         return JSONResponse({"detail": "Content length required"}, 411)
     if path != "/api/health":
         with mutex:
@@ -72,6 +92,12 @@ async def secure(req: Request, call_next):
     if not public and not authenticated(req):
         return JSONResponse({"detail": "Sign in again"}, 401)
     res = await call_next(req)
+    renew = getattr(req.state, "renew_session", None)
+    if renew:
+        token, max_age = renew
+        res.set_cookie(
+            "pilot", token, httponly=True, secure=PROD, samesite="lax", max_age=max_age, path="/api"
+        )
     res.headers.update(
         {
             "Cache-Control": "no-store",
@@ -104,12 +130,14 @@ def auth(request: Request):
     return dict(signed=authenticated(request), google=google_ready(), local=not PROD)
 
 
-def session_cookie(s, res):
+def session_cookie(s, res, remember=True):
     token = secrets.token_urlsafe(36)
+    ttl = SESSION_REMEMBER_TTL if remember else SESSION_SHORT_TTL
+    kind = "session" if remember else "session_short"
     s.query(Auth).filter(Auth.expires < time.time()).delete()
-    s.add(Auth(kind="session", digest=digest(token), expires=time.time() + 43200))
+    s.add(Auth(kind=kind, digest=digest(token), expires=time.time() + ttl))
     s.commit()
-    res.set_cookie("pilot", token, httponly=True, secure=PROD, samesite="lax", max_age=43200, path="/api")
+    res.set_cookie("pilot", token, httponly=True, secure=PROD, samesite="lax", max_age=ttl, path="/api")
 
 
 @app.post("/api/login")
@@ -117,27 +145,39 @@ def login(body: dict, res: Response):
     if PROD or not secrets.compare_digest(str(body.get("key", "")).encode(), LOGIN_KEY.encode()):
         error("Invalid access key", 401)
     with Session() as s:
-        session_cookie(s, res)
+        session_cookie(s, res, bool(body.get("remember", True)))
     return {"ok": True}
 
 
 @app.post("/api/logout")
 def logout(request: Request, res: Response):
+    token = request.cookies.get("pilot", "")
     with Session() as s:
-        s.query(Auth).filter_by(digest=digest(request.cookies["pilot"])).delete()
+        if token:
+            s.query(Auth).filter_by(digest=digest(token)).delete()
+            s.commit()
+    res.delete_cookie("pilot", path="/api")
+    return {"ok": True}
+
+
+@app.post("/api/logout/all")
+def logout_all(res: Response):
+    with Session() as s:
+        s.query(Auth).filter(Auth.kind.in_(["session", "session_short"])).delete()
         s.commit()
     res.delete_cookie("pilot", path="/api")
     return {"ok": True}
 
 
 @app.get("/api/oauth/{action}")
-def oauth(action: str, request: Request, state: str = "", code: str = ""):
+def oauth(action: str, request: Request, state: str = "", code: str = "", remember: int = 1):
     if not google_ready():
         error("Google credentials missing")
     with Session() as s:
         if action in ("login", "gmail"):
             raw = secrets.token_urlsafe(30)
-            s.add(Auth(kind=action, digest=digest(raw), expires=time.time() + 600))
+            flow_kind = "gmail" if action == "gmail" else ("login_remember" if remember else "login_short")
+            s.add(Auth(kind=flow_kind, digest=digest(raw), expires=time.time() + 600))
             s.commit()
             r = RedirectResponse(gmail.google_url(raw, action == "gmail"))
             r.set_cookie(
@@ -148,7 +188,7 @@ def oauth(action: str, request: Request, state: str = "", code: str = ""):
         if (
             action != "callback"
             or not flow
-            or flow.kind not in ("login", "gmail")
+            or flow.kind not in ("login", "login_remember", "login_short", "gmail")
             or request.cookies.get("flow") != state
         ):
             error("Expired OAuth request")
@@ -165,15 +205,17 @@ def oauth(action: str, request: Request, state: str = "", code: str = ""):
         owner.subject = user["sub"]
         r = RedirectResponse(ORIGIN + "/#integrations" if kind == "gmail" else ORIGIN + "/")
         if kind == "gmail":
+            existing = s.get(Mail, 1)
+            refresh = tokens.get("refresh_token") or (existing.tokens.get("refresh_token") if existing else "")
             if (
                 not authenticated(request)
-                or not tokens.get("refresh_token")
+                or not refresh
                 or not all(k in tokens.get("scope", "") for k in ("gmail.readonly", "gmail.send"))
             ):
                 error("Reconnect and grant Gmail permissions")
-            s.merge(Mail(id=1, tokens={"refresh_token": tokens["refresh_token"], "email": user["email"]}))
+            s.merge(Mail(id=1, tokens={"refresh_token": refresh, "email": user["email"]}))
             stop(s)
-        session_cookie(s, r)
+        session_cookie(s, r, remember=(kind != "login_short"))
         r.delete_cookie("flow", path="/api/oauth")
         return r
 
@@ -493,6 +535,32 @@ def export(ext: str, ids: str = ""):
         return attachment(out.getvalue().encode("utf-8-sig"), "Applications.csv")
 
 
+@app.post("/api/cron/tick")
+def cron_tick(request: Request):
+    secret_val = os.getenv("CRON_SECRET", "").strip()
+    if not secret_val:
+        error("CRON_SECRET not configured", 503)
+    auth_hdr = request.headers.get("authorization", "")
+    provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else request.headers.get("x-cron-secret", "").strip()
+    if not provided or not secrets.compare_digest(provided.encode(), secret_val.encode()):
+        error("Unauthorized cron trigger", 401)
+    tick()
+    processed = drain_all(12)
+    return {"ok": True, "processed": processed}
+
+
+@app.post("/api/gmail/test")
+def test_gmail():
+    try:
+        res = gmail.send_test()
+        with Session() as s:
+            log(s, "Test email sent to owner • " + res["message"], notice=True)
+            s.commit()
+        return {"ok": True, "message": res["message"]}
+    except Exception as exc:
+        error(str(exc), 400)
+
+
 @app.post("/api/control/{action}")
 def control(action: str, body: dict, bg: BackgroundTasks):
     with Session() as s:
@@ -502,11 +570,11 @@ def control(action: str, body: dict, bg: BackgroundTasks):
             stop(s, "Stopped" if action == "stop" else "Paused")
         elif action in ("sandbox", "live"):
             if action == "live":
-                if os.getenv("ENABLE_LIVE") != "true" or not s.get(Profile, 1).verified or not mapping():
-                    error("Confirm profile and configure an approved employer")
+                if os.getenv("ENABLE_LIVE") != "true" or not s.get(Profile, 1).verified:
+                    error("Confirm profile and enable ENABLE_LIVE on the server")
                 if body.get("consent") != "AUTHORIZE" or body.get("generation") != c.generation:
                     error("Review and authorize the current settings")
-                if any(c.data[k] for k in ("email", "followups", "reportEmail")) and not s.get(Mail, 1):
+                if any(c.data.get(k) for k in ("email", "followups", "reportEmail")) and not s.get(Mail, 1):
                     error("Connect Gmail first")
             stop(s)
             c.sandbox = action != "live"
@@ -520,11 +588,19 @@ def control(action: str, body: dict, bg: BackgroundTasks):
                     )
                 )
         elif action in ("all", "discover", "mail", "report"):
-            if s.query(Task).filter(Task.state.in_(["Queued", "Running"]), Task.name == action).first():
-                error("Run already pending")
+            recover_tasks(s, retry_failed=False)
+            active = s.query(Task).filter(Task.state.in_(["Queued", "Running"]), Task.name == action).first()
+            if active:
+                if active.state == "Queued" and active.created < time.time() - 120:
+                    active.state = "Cancelled"
+                else:
+                    error("Run already in progress")
             enqueue(s, action)
-            if not PROD:
-                bg.add_task(drain)
+            bg.add_task(drain_all)
+        elif action == "recover":
+            count = recover_tasks(s, retry_failed=True)
+            if count or s.query(Task).filter_by(state="Queued").first():
+                bg.add_task(drain_all)
         elif action == "read":
             s.query(Notice).update({"seen": True})
         else:
@@ -568,23 +644,50 @@ def state():
         bank = answers(s)
         account = s.get(Mail, 1)
         last = s.query(Run).filter_by(state="Completed").order_by(Run.ended.desc()).first()
+        last_run = s.query(Run).order_by(Run.id.desc()).first()
+        last_err = s.query(Error).order_by(Error.id.desc()).first()
+        active_tasks = s.query(Task).filter(Task.state.in_(["Queued", "Running"])).count()
+        running_tasks = s.query(Task).filter_by(state="Running").count()
+        hb_ok = bool(c.heartbeat and time.time() - c.heartbeat < 1200)
+        if c.state == "Paused":
+            truthful = "Paused"
+        elif c.state == "Stopped":
+            truthful = "Stopped"
+        elif running_tasks > 0:
+            truthful = "Processing"
+        elif not hb_ok and c.state == "Running":
+            truthful = "Worker offline"
+        elif not pr.verified:
+            truthful = "Authorization required"
+        elif c.data.get("email") and not account:
+            truthful = "Gmail disconnected"
+        elif c.state == "Running":
+            truthful = "Scheduled"
+        else:
+            truthful = c.state
         return dict(
             profile=p,
             preferences=preferences(s),
-            settings=c.data,
+            settings={**DEFAULT["settings"], **c.data},
             verified=pr.verified,
             resume=pr.resume,
             control=dict(
                 state=c.state,
+                truthfulStatus=truthful,
+                workerOnline=hb_ok,
                 sandbox=c.sandbox,
                 generation=c.generation,
                 heartbeat=c.heartbeat,
+                lastTrigger=last_run.created if last_run else None,
+                lastError=last_err.detail if last_err else None,
                 next=next_slot(c),
                 last=last.ended if last else None,
-                live=os.getenv("ENABLE_LIVE") == "true" and bool(mapping()),
+                live=os.getenv("ENABLE_LIVE") == "true",
                 employers=list(mapping()),
                 today=midnight(c.data),
-                pending=s.query(Task).filter(Task.state.in_(["Queued", "Running"])).count(),
+                pending=active_tasks,
+                running=running_tasks,
+                gmailEmail=account.tokens.get("email") if account else None,
             ),
             sources=capabilities({x.name: x for x in s.query(Source)}, s.get(Integration, 1).config),
             resumes=[dict(id=x.id, name=x.name, created=x.created, **x.extracted) for x in s.query(Resume)],

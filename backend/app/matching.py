@@ -206,11 +206,9 @@ def evaluate(j, p, f, now=None):
     if domestic and not f["domestic"] or anywhere and not f["international"]:
         rejected.append("Region excluded")
     local = any(contains(loc, x) for x in f["locations"]) or (
-        mode == "Remote"
-        and (
-            (domestic and "Remote India" in f["locations"])
-            or (anywhere and "International Remote" in f["locations"])
-        )
+        domestic and ("Pan India" in f["locations"] or (mode == "Remote" and "Remote India" in f["locations"]))
+    ) or (
+        mode == "Remote" and anywhere and "International Remote" in f["locations"]
     )
     if not local:
         if not loc or mode == "Remote":
@@ -341,8 +339,16 @@ def key_for(question):
         q,
     ):
         q = "expected annual salary inr"
-    elif re.fullmatch(r"(?:(?:what is|enter) )?(?:your )?notice period", q):
+    elif re.fullmatch(r"(?:(?:what is|enter|state) )?(?:your )?notice period(?: in days)?", q):
         q = "notice period"
+    elif re.fullmatch(r"(?:(?:what is|enter|state) )?(?:your )?current (?:ctc|salary|annual salary|compensation)", q):
+        q = "what is your current ctc"
+    elif re.fullmatch(r"(?:are you )?(?:willing|open) to relocate(?: to .+)?", q):
+        q = "are you willing to relocate"
+    elif re.fullmatch(r"why do you want to (?:join|work (?:with|for|at)) (?:us|our company|this company)", q):
+        q = "why do you want to join our company"
+    elif re.fullmatch(r"are you available (?:for immediate joining|to join immediately)", q):
+        q = "are you available for immediate joining"
     # Never share two different currency questions that normalize to the same words.
     if "₹" in question:
         q += " inr"

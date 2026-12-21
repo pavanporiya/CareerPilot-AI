@@ -281,22 +281,34 @@ export function Controls({ ctx, full = false }: any) {
   const { s, go, act, busy } = ctx,
     c = s.control,
     running = c.state === "Running",
+    statusLabel = c.truthfulStatus || c.state,
     n = s.jobs.filter((x) => x.applied >= c.today).length,
     target = s.settings.limit;
   const cmd = (k) =>
     act(
       "control/" + k,
       {},
-      k === "all" ? "Run requested" : "Automation updated",
+      k === "all"
+        ? "Run requested"
+        : k === "recover"
+          ? "Recovery triggered"
+          : "Automation updated",
     );
   const [consent, set] = useState("");
   return (
     <div className={"panel controls " + (full ? "formbox" : "")}>
       <div className="row between">
         <h3>Auto Apply</h3>
-        <span className={"status " + (running ? "active" : "")}>
+        <span
+          className={
+            "status " +
+            (statusLabel === "Scheduled" || statusLabel === "Processing"
+              ? "active"
+              : "")
+          }
+        >
           <i />
-          {c.state}
+          {statusLabel}
         </span>
       </div>
       <div className="row between mt-6">
@@ -326,9 +338,26 @@ export function Controls({ ctx, full = false }: any) {
             <Radio />
             Worker
             <b>
-              {c.heartbeat && Date.now() / 1000 - c.heartbeat < 120
-                ? "Online"
-                : "No recent heartbeat"}
+              {c.workerOnline
+                ? `Online · ${fmt(c.heartbeat, s.settings.zone)}`
+                : "Offline (no recent heartbeat)"}
+            </b>
+          </div>
+          <div className="row split">
+            <Clock3 />
+            Last trigger
+            <b>
+              {c.lastTrigger
+                ? fmt(c.lastTrigger, s.settings.zone)
+                : "No triggers yet"}
+            </b>
+          </div>
+          <div className="row split">
+            <ShieldCheck />
+            Services
+            <b>
+              DB: Online · Gmail:{" "}
+              {s.gmail ? `Connected (${c.gmailEmail || "owner"})` : "Disconnected"}
             </b>
           </div>
           <div className="row split">
@@ -338,6 +367,12 @@ export function Controls({ ctx, full = false }: any) {
               {s.jobs.find((x) => x.status === "Processing")?.title || "Idle"}
             </b>
           </div>
+          {c.lastError && (
+            <div className="info mt-2">
+              Last error: {c.lastError} — Use Recover &amp; retry or check
+              Integrations.
+            </div>
+          )}
           <p>
             {
               s.jobs.filter(
@@ -345,12 +380,15 @@ export function Controls({ ctx, full = false }: any) {
               ).length
             }{" "}
             eligible · {s.jobs.filter((x) => x.status === "Failed").length}{" "}
-            failed · {c.pending} active tasks
+            failed · {c.pending} queued/active tasks
           </p>
           <div className="row my-5">
-            <B disabled={busy || !!c.pending} onClick={() => cmd("all")}>
+            <B disabled={busy || (c.running ?? 0) > 0} onClick={() => cmd("all")}>
               <Play />
               Run now
+            </B>
+            <B variant="outline" disabled={busy} onClick={() => cmd("recover")}>
+              Recover &amp; retry
             </B>
             {running ? (
               <B variant="outline" onClick={() => cmd("pause")}>
@@ -378,28 +416,29 @@ export function Controls({ ctx, full = false }: any) {
             <div className="subbox">
               <h3>Live authorization</h3>
               <p>
-                Only approved employer integrations can submit. All other jobs
-                need you to finish on the employer website.
+                Authorized actions can deliver via Gmail to verified recruitment
+                addresses or approved employer integrations.
               </p>
               {!s.verified ? (
                 <B onClick={() => go("profile")}>Confirm profile</B>
               ) : !c.live ? (
                 <p>
-                  Live delivery is disabled on this server. Configure approved
-                  employers and ENABLE_LIVE before authorization.
+                  Live delivery is disabled on this server (ENABLE_LIVE=false).
+                  Sandbox discovery and matching remain active.
                 </p>
               ) : (
                 <>
                   <p>
                     {s.settings.mode} mode · up to {target} applications per day
-                    · {s.preferences.threshold}% minimum. Employers include{" "}
-                    {c.employers.join(", ")}. Email{" "}
-                    {s.settings.email ? "on" : "off"}, follow-ups{" "}
-                    {s.settings.followups ? "on" : "off"}, reports by email{" "}
+                    · {s.preferences.threshold}% minimum. Discovery{" "}
+                    {s.settings.discoverEnabled !== false ? "on" : "off"} ·
+                    Matching {s.settings.matchEnabled !== false ? "on" : "off"}{" "}
+                    · Email {s.settings.email ? "on" : "off"} · Follow-ups{" "}
+                    {s.settings.followups ? "on" : "off"} · Daily report{" "}
                     {s.settings.reportEmail ? "on" : "off"}.
                   </p>
                   <Field
-                    label="Type AUTHORIZE to allow live submissions with these settings"
+                    label="Type AUTHORIZE to enable live automation with these settings"
                     value={consent}
                     onChange={set}
                   />
@@ -410,11 +449,11 @@ export function Controls({ ctx, full = false }: any) {
                       act(
                         "control/live",
                         { consent, generation: c.generation },
-                        "Live mode enabled",
+                        "Live automation enabled",
                       )
                     }
                   >
-                    Authorize live submissions
+                    Enable Live Automation
                   </B>
                 </>
               )}

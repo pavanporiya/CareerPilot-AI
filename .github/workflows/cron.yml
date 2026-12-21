@@ -1,0 +1,26 @@
+name: Cloud Scheduler Cron
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+jobs:
+  tick:
+    name: Trigger CareerPilot Cloud Tick
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call protected cron endpoint
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://careerpilot-ai-production-165350b3.up.railway.app' }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "CRON_SECRET secret is not configured in GitHub repository secrets."
+            exit 1
+          fi
+          curl --fail --silent --show-error --retry 3 --retry-delay 10 --max-time 120 \
+            -X POST "${BACKEND_URL}/api/cron/tick" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d '{}'

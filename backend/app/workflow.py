@@ -15,6 +15,8 @@ from .matching import (
     similar,
     suggest,
     valid_mail,
+    risk,
+    safe_url,
 )
 from .connectors import mapping, Listing, CONNECT, BOARDS
 from .forms import Review, Uncertain
@@ -210,27 +212,44 @@ def attention(s, a, reason, question=None):
 def channel(j, c):
     host = urlsplit(j["url"]).hostname
     cfg = mapping().get(host, {})
-    if not j.get("trusted") or cfg.get("company") != j["company"] or not cfg.get("permission"):
-        return "manual"
-    if c.data["email"] and cfg.get("acceptsEmail") and valid_mail(j) and not j["questions"]:
-        return "email"
-    if cfg.get("steps") and forms.allowed(j["url"], host, cfg):
+    trusted_employer = (
+        j.get("trusted") and cfg.get("company") == j["company"] and cfg.get("permission")
+    )
+    if c.data.get("email") and valid_mail(j) and not j.get("questions"):
+        if trusted_employer and not cfg.get("acceptsEmail", True):
+            pass
+        else:
+            return "email"
+    if (
+        trusted_employer
+        and c.data.get("employerApiEnabled", True)
+        and cfg.get("steps")
+        and forms.allowed(j["url"], host, cfg)
+    ):
         return "form"
     return "manual"
 
 
 def verify_listing(j):
-    """Immediately before sending, require the exact vacancy on the approved feed."""
+    """Immediately before sending, verify the listing is valid and not expired."""
     host = urlsplit(j["url"]).hostname
+    if j.get("trusted") or host in mapping():
+        try:
+            for raw in CONNECT["Employer"](host, ""):
+                if raw.get("url") != j["url"]:
+                    continue
+                current = Listing(**raw).model_dump()
+                return all(current[k] == j.get(k) for k in current)
+        except Exception:
+            return False
+        return False
     try:
-        for raw in CONNECT["Employer"](host, ""):
-            if raw.get("url") != j["url"]:
-                continue
-            current = Listing(**raw).model_dump()
-            return all(current[k] == j.get(k) for k in current)
+        safe_url(j["url"])
     except Exception:
         return False
-    return False
+    if j.get("deadline") and j["deadline"] < time.time():
+        return False
+    return valid_mail(j) and risk(j) == "Low Risk"
 
 
 def within_cap(s, src, c):
@@ -439,15 +458,32 @@ def report(s, days):
     items = records(s)
     new = [r for r in items if r["created"] >= start]
     sent = [r for r in items if (r["applied"] or 0) >= start]
+    c = s.get(Control, 1)
 
     def top(data):
         return ", ".join(f"{x} ({n})" for x, n in Counter(data).most_common(6)) or "—"
+
+    zero_reason = "—"
+    if not sent:
+        if c.sandbox:
+            zero_reason = "Sandbox mode active"
+        elif c.state != "Running":
+            zero_reason = f"Automation {c.state.lower()}"
+        elif not s.get(Mail, 1) and settings.get("email"):
+            zero_reason = "Gmail disconnected"
+        elif not any(i["match"]["eligible"] for i in new):
+            zero_reason = "No eligible jobs discovered"
+        else:
+            zero_reason = "Manual approval or site submission required"
 
     return {
         "Jobs discovered": len(new),
         "Eligible jobs": sum(i["match"]["eligible"] for i in new),
         "Applications submitted": len(sent),
+        "Emails sent": sum(1 for r in sent if r.get("email")),
+        "Companies contacted": ", ".join(dict.fromkeys(r["company"] for r in sent)) or "—",
         "Daily target": settings["limit"],
+        "Reasons for zero applications": zero_reason,
         "Excellent matches": sum(i["match"]["score"] >= 90 for i in new),
         "Strong matches": sum(80 <= i["match"]["score"] < 90 for i in new),
         "Manual actions required": sum(

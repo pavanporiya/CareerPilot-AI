@@ -17,11 +17,15 @@ class Settings(Strict):
     perSource: int = Field(ge=1, le=50)
     zone: str
     weekends: bool
+    discoverEnabled: bool = True
+    matchEnabled: bool = True
     tailor: bool
     letter: bool
     email: bool
+    employerApiEnabled: bool = True
     notify: bool
     followups: bool
+    interviewTracking: bool = True
     reportEmail: bool
     mode: Literal["Manual", "Automatic"]
     first: int = Field(ge=1, le=90)

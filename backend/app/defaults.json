@@ -98,7 +98,7 @@
     "minimum": 300000,
     "minimumStipend": 15000,
     "maxYears": 2,
-    "threshold": 75,
+    "threshold": 80,
     "maxAge": 72,
     "unknownSalary": "Review",
     "unpaid": false,
@@ -106,14 +106,18 @@
     "international": true
   },
   "settings": {
-    "limit": 50,
-    "perSource": 50,
+    "limit": 20,
+    "perSource": 20,
     "zone": "Asia/Kolkata",
     "weekends": true,
+    "discoverEnabled": true,
+    "matchEnabled": true,
     "tailor": true,
     "letter": true,
     "email": false,
+    "employerApiEnabled": true,
     "followups": false,
+    "interviewTracking": true,
     "notify": false,
     "reportEmail": false,
     "first": 7,
@@ -128,7 +132,7 @@
       "refresh": "13:00",
       "remaining": "16:00",
       "mail": "18:00",
-      "report": "20:00"
+      "report": "21:00"
     }
   },
   "questions": [

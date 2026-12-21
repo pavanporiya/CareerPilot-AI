@@ -69,28 +69,48 @@ def exchange(code):
 def headers():
     with Session() as s:
         row = s.get(Mail, 1)
-        if not row:
+        if not row or not row.tokens.get("refresh_token"):
             raise Review("Connect Gmail in Integrations")
-        r = httpx.post(
-            TOKEN,
-            data={
-                **credentials(),
-                "grant_type": "refresh_token",
-                "refresh_token": row.tokens["refresh_token"],
-            },
-        )
+        try:
+            r = httpx.post(
+                TOKEN,
+                data={
+                    **credentials(),
+                    "grant_type": "refresh_token",
+                    "refresh_token": row.tokens["refresh_token"],
+                },
+                timeout=12,
+            )
+        except Exception:
+            raise Review("Could not reach Google OAuth server. Retry shortly.")
         if r.status_code != 200:
-            raise Review("Reconnect Gmail")
-        return {"Authorization": "Bearer " + r.json()["access_token"]}
+            err = ""
+            try:
+                err = r.json().get("error", "")
+            except Exception:
+                pass
+            if err == "invalid_grant":
+                log(s, "Gmail token expired or revoked • reconnect in Integrations", notice=True)
+                s.commit()
+                raise Review("Gmail authorization expired or revoked. Reconnect Gmail in Integrations.")
+            raise Review("Reconnect Gmail in Integrations")
+        token = r.json().get("access_token")
+        if not token:
+            raise Review("Reconnect Gmail in Integrations")
+        return {"Authorization": "Bearer " + token}
 
 
 def send(to, subject, body, guard, files=None, thread=None):
+    if not to or not re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", to.strip()):
+        raise Review("Invalid recipient email address")
     msg = EmailMessage()
-    msg["To"] = to
+    msg["To"] = to.strip()
     msg["Subject"] = subject
     msg.set_content(body)
     for name, data in (files or {}).items():
-        msg.add_attachment(data, maintype="application", subtype="pdf", filename=name)
+        if not isinstance(data, (bytes, bytearray)) or not data or len(data) > 5_000_000:
+            raise Review("Invalid or oversized email attachment: " + str(name))
+        msg.add_attachment(bytes(data), maintype="application", subtype="pdf", filename=name)
     auth = headers()
     payload = {"raw": base64.urlsafe_b64encode(msg.as_bytes()).decode()}
     if thread:
@@ -109,6 +129,18 @@ def send(to, subject, body, guard, files=None, thread=None):
         raise
     except Exception as e:
         raise Uncertain() from e
+
+
+def send_test():
+    owner = os.getenv("OWNER_EMAIL", "").strip()
+    if not owner:
+        raise Review("OWNER_EMAIL not configured")
+    return send(
+        owner,
+        "CareerPilot AI — Gmail Test Email",
+        "This is a test email from CareerPilot AI confirming that Gmail OAuth and delivery are working properly.",
+        lambda: True,
+    )
 
 
 patterns = [

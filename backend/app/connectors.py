@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field, field_validator, ConfigDict
 from typing import Literal
 from .matching import safe_url, timestamp
 
-MANUAL = "LinkedIn Jobs|Naukri|Indeed|Internshala|Foundit|Shine|Apna|Hirist|Cutshort|Unstop|Freshersworld|Wellfound|Glassdoor|Remote OK|We Work Remotely|Himalayas|Jobicy|Y Combinator Jobs|Workday|BambooHR|Zoho Recruit|Freshteam".split(
+MANUAL = "LinkedIn Jobs|Naukri|Indeed|Internshala|Foundit|Shine|Apna|Hirist|Cutshort|Unstop|Freshersworld|Wellfound|Glassdoor|Remote OK|We Work Remotely|Jobicy|Y Combinator Jobs|Workday|BambooHR|Zoho Recruit|Freshteam".split(
     "|"
 )
 
@@ -216,6 +216,39 @@ def jsearch(_, query):
         )
 
 
+def arbeitnow(_, query):
+    for page in (1, 2):
+        data = fetch("https://www.arbeitnow.com/api/job-board-api", {"page": page})
+        for x in data.get("data", []):
+            yield listing(
+                x.get("company_name") or "Company",
+                x["title"],
+                x.get("location") or ("Remote" if x.get("remote") else ""),
+                x["url"],
+                x.get("description") or "",
+                x.get("created_at"),
+                x.get("slug") or x["url"],
+                "Remote" if x.get("remote") else "",
+            )
+
+
+def himalayas(_, query):
+    data = fetch("https://himalayas.app/jobs/api", {"limit": 50})
+    for x in data.get("jobs", []):
+        locs = x.get("locationRestrictions") or []
+        loc = ", ".join(locs) if locs else "Worldwide"
+        yield listing(
+            x.get("companyName") or "Company",
+            x["title"],
+            loc,
+            x.get("applicationLink") or x.get("guid") or "",
+            x.get("description") or x.get("excerpt") or "",
+            x.get("pubDate"),
+            x.get("guid") or x.get("title"),
+            "Remote",
+        )
+
+
 def employer(org, _):
     cfg = mapping()[org]
     if urlsplit(cfg["feed"]).hostname != org:
@@ -232,6 +265,8 @@ def employer(org, _):
 
 CONNECT = {
     "Remotive": remotive,
+    "Arbeitnow": arbeitnow,
+    "Himalayas": himalayas,
     "Greenhouse": greenhouse,
     "Lever": lever,
     "Ashby": ashby,
