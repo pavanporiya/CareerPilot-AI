@@ -1,4 +1,4 @@
-import base64, csv, io, re, threading, urllib.parse as url
+import base64, csv, httpx, io, re, threading, urllib.parse as url
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response, UploadFile, HTTPException, BackgroundTasks
